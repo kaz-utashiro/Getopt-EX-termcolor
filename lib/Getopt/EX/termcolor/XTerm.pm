@@ -31,6 +31,7 @@ use Data::Dumper;
 use IO::Handle;
 use Term::ReadKey;
 use POSIX qw(tcgetpgrp);
+use IO::Select;
 
 use Getopt::EX::termcolor;
 
@@ -53,7 +54,11 @@ sub get_color {
 }
 
 our $debug = $ENV{DEBUG_GETOPTEX};
-our $TIMEOUT = $ENV{TERMCOLOR_XTERM_TIMEOUT} || 0.1;
+# The request is followed by Primary Device Attributes (DA1), which
+# virtually every terminal answers, and the reply is read until the
+# DA1 answer arrives.  The timeout only matters for a terminal that
+# answers neither, so it can be generous.
+our $TIMEOUT = $ENV{TERMCOLOR_XTERM_TIMEOUT} || 0.5;
 
 use constant {
     CSI => "\e[", # Control Sequence Introducer
@@ -95,6 +100,8 @@ sub osc_stp {
 }
 
 my $osc_st_re = qr/[\a\x9c]|\e\\/;
+my $da1_request = CSI . "c";
+my $da1_answer_re = qr/\e\[\?[\d;]*c\z/;
 my $osc_answer_re = qr/\e\]\d+;(?<answer>[\x08-\x13\x20-\x7d]*)$osc_st_re/;
 
 sub osc_answer {
@@ -122,7 +129,19 @@ sub ask {
     }
     local $SIG{TTOU} = local $SIG{TTIN} = q(IGNORE);
     ReadMode "cbreak", $tty;
-    printflush $tty $request;
+    # Input already waiting on the terminal (type-ahead, or a command
+    # sent by a terminal multiplexer restoring a session) would be read
+    # as part of the answer and lost.  Leave it to the shell and skip.
+    if (IO::Select->new($tty)->can_read(0)) {
+	ReadMode "restore", $tty;
+	warn sprintf("[%s] Pending input: skip\n", __PACKAGE__) if $debug;
+	return;
+    }
+    # Send DA1 after the request.  Terminals answer in order, so the
+    # OSC answer, if any, comes before the DA1 answer.  Reading up to
+    # the DA1 answer leaves no late reply behind to leak into the
+    # shell's input.
+    printflush $tty $request . $da1_request;
     my $timeout = $TIMEOUT;
     my $answer = '';
     while (defined (my $key = ReadKey $timeout, $tty)) {
@@ -132,7 +151,7 @@ sub ask {
 		$key =~ /\P{Cc}/ ? $key : uncntrl $key;
 	}
 	$answer .= $key;
-	last if $answer =~ /$osc_st_re\z/;
+	last if $answer =~ $da1_answer_re;
     }
     ReadMode "restore", $tty;
     if ($debug) {
